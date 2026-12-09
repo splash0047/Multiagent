@@ -1,11 +1,10 @@
 from fastapi import FastAPI, Request, UploadFile, File
 from fastapi.responses import StreamingResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, SecretStr, field_validator
 from typing import List, Optional
 import json
 import asyncio
-import os
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -13,6 +12,7 @@ load_dotenv()
 from src.orchestrator.pipeline import build_pipeline
 from src.agents.ingestion import ingest_document
 from src.tools.document_parser import SUPPORTED_EXTENSIONS
+from src.utils.request_context import research_credentials
 from src.utils.logger import get_logger
 from src.utils.llm_router import is_ollama_available, reset_tracker, get_tracker
 from src.utils.config import REASONING_TIER, CLASSIFICATION_TIER, AGENT_TIERS
@@ -35,9 +35,17 @@ class UploadedDocRef(BaseModel):
     num_chunks: int
 
 class QueryRequest(BaseModel):
-    query: str
+    query: str = Field(min_length=1, max_length=10000)
     uploaded_docs: Optional[List[UploadedDocRef]] = None
-    openai_api_key: Optional[str] = None
+    openai_api_key: Optional[SecretStr] = None
+
+    @field_validator("query")
+    @classmethod
+    def nonempty_query(cls, value):
+        value = value.strip()
+        if not value:
+            raise ValueError("query must contain non-whitespace text")
+        return value
 
 workflow = build_pipeline()
 pipeline_app = workflow.compile()
@@ -141,34 +149,30 @@ async def research(req: QueryRequest):
             "no_result_flag": False,
         }
         
-        # Set API Key in environment if provided
-        if req.openai_api_key:
-            os.environ["OPENAI_API_KEY"] = req.openai_api_key
-        
-        # We use astream to stream graph updates
-        try:
-            async for output in pipeline_app.astream(initial_state):
-                # LangGraph yields a dictionary mapping node names to their output states
-                for node_name, state_update in output.items():
-                    log.info(f"Node completed: {node_name}")
+        api_key = req.openai_api_key.get_secret_value() if req.openai_api_key else None
+        with research_credentials(api_key):
+            reset_tracker()
+            # We use astream to stream graph updates
+            try:
+                async for output in pipeline_app.astream(initial_state):
+                    # LangGraph yields a dictionary mapping node names to their output states
+                    for node_name, state_update in output.items():
+                        log.info(f"Node completed: {node_name}")
                     
-                    # Prepare SSE payload
-                    payload = {
-                        "node": node_name,
-                        "state_update": state_update
-                    }
+                        # Prepare SSE payload
+                        payload = {
+                            "node": node_name,
+                            "state_update": state_update
+                        }
                     
-                    yield f"data: {json.dumps(payload)}\n\n"
-                    # Small sleep to allow connections to yield
-                    await asyncio.sleep(0.01)
+                        yield f"data: {json.dumps(payload)}\n\n"
+                        # Small sleep to allow connections to yield
+                        await asyncio.sleep(0.01)
                     
-            yield f"data: {json.dumps({'status': 'completed'})}\n\n"
-        except Exception as e:
-            log.error(f"Pipeline error: {e}")
-            yield f"data: {json.dumps({'error': str(e)})}\n\n"
-        finally:
-            if req.openai_api_key and "OPENAI_API_KEY" in os.environ:
-                del os.environ["OPENAI_API_KEY"]
+                yield f"data: {json.dumps({'status': 'completed', 'model_usage_log': get_tracker().summary()})}\n\n"
+            except Exception as e:
+                log.error(f"Pipeline error: {e}")
+                yield f"data: {json.dumps({'error': 'Research failed. Check server logs for details.'})}\n\n"
 
     return StreamingResponse(event_generator(), media_type="text/event-stream")
 

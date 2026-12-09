@@ -1,0 +1,12 @@
+# Offline regression test environment; external services are mocked.
+fastapi==0.115.0
+httpx==0.29.0
+pydantic==2.9.0
+python-multipart==0.0.34
+python-dotenv==1.2.4
+PyYAML==6.0.4
+loguru==0.8.0
+langchain-google-genai==4.3.7
+langchain-openai==1.8.8
+pytest==9.2.0
+pytest-asyncio==1.5.0

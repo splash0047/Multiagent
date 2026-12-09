@@ -10,6 +10,9 @@ Tracks every call for cost analysis.
 """
 
 import time
+from contextvars import ContextVar
+from threading import Lock
+from src.utils.request_context import get_openai_api_key
 from typing import Literal, Optional, List, Dict, Any
 from dataclasses import dataclass, field
 
@@ -46,13 +49,15 @@ class UsageTracker:
 
     def __init__(self):
         self.records: List[LLMCallRecord] = []
+        self._lock = Lock()
 
     def log_call(self, record: LLMCallRecord):
-        self.records.append(record)
+        with self._lock:
+            self.records.append(record)
 
     def summary(self) -> Dict[str, Any]:
         """Return a compact summary for the explainability log."""
-        cloud_calls = sum(1 for r in self.records if r.provider == "google")
+        cloud_calls = sum(1 for r in self.records if r.provider in ("google", "openai"))
         local_calls = sum(1 for r in self.records if r.provider == "ollama")
         fallbacks = sum(1 for r in self.records if r.fallback_used)
         total_latency = sum(r.latency_ms for r in self.records)
@@ -79,18 +84,21 @@ class UsageTracker:
         }
 
 
-# Module-level tracker — reset per pipeline run
-_tracker = UsageTracker()
+# Each task inherits its run tracker; unrelated requests never share it.
+_tracker: ContextVar[Optional[UsageTracker]] = ContextVar("usage_tracker", default=None)
 
 
 def reset_tracker():
     """Reset the usage tracker. Call at pipeline start."""
-    global _tracker
-    _tracker = UsageTracker()
+    _tracker.set(UsageTracker())
 
 
 def get_tracker() -> UsageTracker:
-    return _tracker
+    tracker = _tracker.get()
+    if tracker is None:
+        tracker = UsageTracker()
+        _tracker.set(tracker)
+    return tracker
 
 
 # ── Ollama Availability Check ──────────────────────────────
@@ -126,11 +134,11 @@ def _build_ollama_llm(model: str, base_url: str, temperature: float):
 
 def _build_cloud_llm(model: str, temperature: float):
     """Build a Cloud LLM instance (OpenAI or Google). Returns (llm, actual_model, provider)."""
-    import os
-    if os.environ.get("OPENAI_API_KEY"):
+    api_key = get_openai_api_key()
+    if api_key:
         from langchain_openai import ChatOpenAI
         openai_model = "gpt-4o"
-        return ChatOpenAI(model=openai_model, temperature=temperature), openai_model, "openai"
+        return ChatOpenAI(model=openai_model, temperature=temperature, api_key=api_key), openai_model, "openai"
     
     return ChatGoogleGenerativeAI(model=model, temperature=temperature), model, "google"
 
@@ -196,7 +204,7 @@ class _RoutedLLM:
                 result = self._llm.invoke(messages, **kwargs)
                 latency = (time.perf_counter() - start) * 1000
 
-                _tracker.log_call(LLMCallRecord(
+                get_tracker().log_call(LLMCallRecord(
                     agent=self._agent_name,
                     tier=self._tier,
                     model=self._model,
@@ -241,7 +249,7 @@ class _RoutedLLM:
                         result = fallback_llm.invoke(messages, **kwargs)
                         fb_latency = (time.perf_counter() - start_fb) * 1000
 
-                        _tracker.log_call(LLMCallRecord(
+                        get_tracker().log_call(LLMCallRecord(
                             agent=self._agent_name,
                             tier=self._tier,
                             model=actual_fb_model,
@@ -259,7 +267,7 @@ class _RoutedLLM:
                         raise fb_e
 
                 # No fallback possible — re-raise
-                _tracker.log_call(LLMCallRecord(
+                get_tracker().log_call(LLMCallRecord(
                     agent=self._agent_name,
                     tier=self._tier,
                     model=self._model,

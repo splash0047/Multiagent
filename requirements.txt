@@ -1,5 +1,6 @@
 langchain
 langchain-google-genai
+langchain-openai
 langchain-anthropic
 langchain-chroma
 pinecone
